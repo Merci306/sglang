@@ -37,9 +37,10 @@ const DISPATCH_TRANSIT_GRACE: Duration = Duration::from_millis(50);
 /// would charge nothing and send every request to that rank until its KV
 /// shows up.
 pub fn expected_rank_tokens(worker: &Worker, loads: &[RankLoad]) -> Vec<(u32, u64)> {
+    let ranks = worker.dp_ranks();
     let mut means: Vec<(u64, u64)> = loads
         .iter()
-        .filter(|load| load.num_reqs > 0)
+        .filter(|load| load.rank < ranks && load.num_reqs > 0)
         .map(|load| (load.num_tokens / load.num_reqs, load.num_reqs))
         .filter(|&(mean, _)| mean > 0)
         .collect();
@@ -56,6 +57,7 @@ pub fn expected_rank_tokens(worker: &Worker, loads: &[RankLoad]) -> Vec<(u32, u6
         .map_or(0, |&(mean, _)| mean);
     loads
         .iter()
+        .filter(|load| load.rank < ranks)
         .map(|load| {
             let (sent, mut grace) = worker.dp_rank_dispatched_charges(
                 load.rank,
@@ -609,5 +611,45 @@ mod tests {
             ..default
         };
         assert!(filter_prefix_depths(&depths, &[1], 5, 160, &strict_ratio).is_empty());
+    }
+
+    #[test]
+    fn expected_rank_tokens_ignores_out_of_range_ranks_without_panicking_or_skewing_median() {
+        let w = worker(2);
+        let at = Instant::now();
+        // Out-of-range ranks (e.g. stale ZMQ load entries after a worker restarts
+        // with fewer DP ranks) must not panic slot lookup or skew the median `per_req`.
+        let loads = [
+            RankLoad {
+                rank: 0,
+                num_tokens: 100,
+                num_reqs: 1,
+                at,
+            },
+            RankLoad {
+                rank: 1,
+                num_tokens: 400,
+                num_reqs: 4,
+                at,
+            },
+            RankLoad {
+                rank: 2,
+                num_tokens: 500_000,
+                num_reqs: 50,
+                at,
+            },
+            RankLoad {
+                rank: 3,
+                num_tokens: 500_000,
+                num_reqs: 50,
+                at,
+            },
+        ];
+        assert_eq!(expected_rank_tokens(&w, &loads), [(0, 200), (1, 800)]);
+
+        let (picked, _guard) =
+            select_and_guard_dp_rank(&w, None, &[], None, Some(&loads), TOKENS, 0)
+                .expect("valid ranks 0 and 1 are covered");
+        assert_eq!(picked, 0);
     }
 }

@@ -696,7 +696,9 @@ impl Worker {
     }
 
     pub fn dp_rank_inflight(&self, rank: u32) -> usize {
-        self.dp_rank_inflight[rank as usize].load(Ordering::Relaxed)
+        self.dp_rank_inflight
+            .get(rank as usize)
+            .map_or(0, |count| count.load(Ordering::Relaxed))
     }
 
     /// Advances the round-robin DP-rank position and returns the previous one.
@@ -762,9 +764,11 @@ impl Worker {
     }
 
     /// Stamped requests still in flight on `rank` that were dispatched at or
-    /// after `since`.
+    /// after `since`; 0 for a rank this worker does not have.
     pub fn dp_rank_dispatched_since(&self, rank: u32, since: Instant) -> usize {
-        self.dp_rank_slots[rank as usize].count_acquired_since(since)
+        self.dp_rank_slots
+            .get(rank as usize)
+            .map_or(0, |slots| slots.count_acquired_since(since))
     }
 
     /// Stamped requests on `rank` that were already in flight before `since`
@@ -789,7 +793,8 @@ impl Worker {
     }
 
     /// Partitions stamped dispatches on `rank` relative to `reading_at` into
-    /// post-reading charge sum and grace-window per-slot charges.
+    /// post-reading charge sum and grace-window per-slot charges; `(0, Vec::new())`
+    /// for a rank this worker does not have.
     pub fn dp_rank_dispatched_charges(
         &self,
         rank: u32,
@@ -797,7 +802,11 @@ impl Worker {
         grace: Duration,
         per_req: u64,
     ) -> (u64, Vec<u64>) {
-        self.dp_rank_slots[rank as usize].partition_charges(reading_at, grace, per_req)
+        self.dp_rank_slots
+            .get(rank as usize)
+            .map_or((0, Vec::new()), |slots| {
+                slots.partition_charges(reading_at, grace, per_req)
+            })
     }
 
     pub fn router_inflight_load(&self) -> usize {
@@ -1238,5 +1247,26 @@ mod tests {
             4
         );
         drop((r1, ua, ub, pending));
+    }
+
+    #[test]
+    fn dp_rank_read_accessors_return_empty_for_out_of_range_ranks() {
+        let w = test_worker();
+        assert_eq!(w.dp_ranks(), 1);
+        let since = Instant::now();
+
+        for oob_rank in [1, 99] {
+            assert_eq!(w.dp_rank_inflight(oob_rank), 0);
+            assert_eq!(w.dp_rank_dispatched_since(oob_rank, since), 0);
+            assert_eq!(w.dp_rank_completed_since(oob_rank, since), 0);
+            assert_eq!(
+                w.dp_rank_dispatched_charges(oob_rank, since, Duration::from_millis(50), 100),
+                (0, Vec::new())
+            );
+        }
+
+        let _g = w.dp_rank_timestamped_guard_with_tokens(0, 256);
+        assert_eq!(w.dp_rank_inflight(0), 1);
+        assert_eq!(w.dp_rank_dispatched_since(0, since), 1);
     }
 }
