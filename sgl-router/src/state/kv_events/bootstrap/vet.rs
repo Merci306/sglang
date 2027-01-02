@@ -439,13 +439,17 @@ impl VettedSnapshot {
                 let mut parent = Some(block.external);
                 let mut path = HashSet::new();
                 while let Some(id) = parent {
-                    if checked.contains(&id) {
-                        break;
-                    }
                     let Some(p) = ids.get(&id) else {
                         return Err(VetError::InvalidLoraMapping);
                     };
-                    if !path.insert(id) || p.name != block.name || p.salt != block.salt {
+                    // Verify adapter and salt match before reusing an already-checked ancestor chain.
+                    if p.name != block.name || p.salt != block.salt {
+                        return Err(VetError::InvalidLoraMapping);
+                    }
+                    if checked.contains(&id) {
+                        break;
+                    }
+                    if !path.insert(id) {
                         return Err(VetError::InvalidLoraMapping);
                     }
                     parent = p.parent;
@@ -931,5 +935,81 @@ mod tests {
         assert_eq!(vetted.nodes[0].workers, vec![0]);
         assert_eq!(vetted.cursor_for(&pending), Some(3));
         assert_eq!(vetted.cursor_for(&done), None);
+    }
+
+    fn lora_block(
+        external: i64,
+        parent: Option<i64>,
+        digest_seed: u8,
+        name: &str,
+        salt: Option<&str>,
+    ) -> sgl_kv_indexer::lora::LoraBlock {
+        let digest = [digest_seed; 32];
+        sgl_kv_indexer::lora::LoraBlock {
+            external,
+            lookup: sgl_kv_indexer::lora::lookup_hash(&digest, name),
+            digest,
+            parent,
+            tiers: Tiers::DEVICE.bits(),
+            name: name.to_string(),
+            salt: salt.map(str::to_string),
+        }
+    }
+
+    fn lora_snapshot(blocks: Vec<sgl_kv_indexer::lora::LoraBlock>) -> PeerSnapshot {
+        let nodes = blocks
+            .iter()
+            .map(|b| node(None, b.lookup, vec![0]))
+            .collect();
+        let mut snap = snapshot(vec![wire_worker("http://a", 0)], nodes);
+        snap.format = LORA_SNAPSHOT_FORMAT;
+        snap.lora_blocks = vec![(0, blocks)];
+        snap
+    }
+
+    /// A LoRA child whose parent belongs to a different adapter or salt must
+    /// be rejected regardless of whether the parent appears before or after
+    /// the child in the wire `lora_blocks` list.
+    #[test]
+    fn vet_rejects_cross_adapter_and_cross_salt_lora_parents_regardless_of_order() {
+        let known = live(&[("http://a", 0)]);
+
+        // Cross-adapter link: parent in "lora-a", child in "lora-b".
+        let parent_a = lora_block(1, None, 1, "lora-a", Some("s1"));
+        let child_b = lora_block(2, Some(1), 2, "lora-b", Some("s1"));
+        for blocks in [
+            vec![parent_a.clone(), child_b.clone()],
+            vec![child_b.clone(), parent_a.clone()],
+        ] {
+            let err = VettedSnapshot::from_wire(lora_snapshot(blocks), &known, Some(64))
+                .expect_err("cross-adapter LoRA parent must be rejected in any block order");
+            assert_eq!(err, VetError::InvalidLoraMapping);
+            assert_eq!(err.outcome(), SnapshotOutcome::Rejected);
+        }
+
+        // Cross-salt link: same adapter "lora-a", different salt.
+        let child_other_salt = lora_block(3, Some(1), 3, "lora-a", Some("s2"));
+        for blocks in [
+            vec![parent_a.clone(), child_other_salt.clone()],
+            vec![child_other_salt.clone(), parent_a.clone()],
+        ] {
+            let err = VettedSnapshot::from_wire(lora_snapshot(blocks), &known, Some(64))
+                .expect_err("cross-salt LoRA parent must be rejected in any block order");
+            assert_eq!(err, VetError::InvalidLoraMapping);
+            assert_eq!(err.outcome(), SnapshotOutcome::Rejected);
+        }
+
+        // Valid 3-block chain under one adapter and salt is accepted in both orders.
+        let mid_a = lora_block(4, Some(1), 4, "lora-a", Some("s1"));
+        let leaf_a = lora_block(5, Some(4), 5, "lora-a", Some("s1"));
+        for blocks in [
+            vec![parent_a.clone(), mid_a.clone(), leaf_a.clone()],
+            vec![leaf_a.clone(), mid_a.clone(), parent_a.clone()],
+        ] {
+            let vetted = VettedSnapshot::from_wire(lora_snapshot(blocks), &known, Some(64))
+                .expect("valid same-adapter/same-salt chain must be accepted in any order");
+            assert_eq!(vetted.lora_blocks.len(), 1);
+            assert_eq!(vetted.lora_blocks[0].1.len(), 3);
+        }
     }
 }
