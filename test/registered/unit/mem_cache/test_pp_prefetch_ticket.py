@@ -1006,6 +1006,161 @@ class TestPPPrefetchTicket(CustomTestCase):
                 self.assertEqual(len(sidecar_frees), 1)
                 self.assertIs(sidecar_frees[0].args[0], borrowed_indices)
 
+    def test_same_rid_retry_while_aborted_ticket_in_flight_gets_own_ticket(self):
+        """A request reusing an aborted request's rid before its L3 prefetch
+        acknowledges must obtain and complete its own ticket without losing
+        the retired operation's host buffers."""
+        c = self.c
+        for abort_before_command in (False, True):
+            with self.subTest(abort_before_command=abort_before_command):
+                rid = f"retry_{int(abort_before_command)}"
+                first_buf = torch.arange(0, 8)
+                second_buf = torch.arange(100, 108)
+                c.mem_pool_host.alloc.side_effect = [first_buf, second_buf]
+                c.mem_pool_host.free.reset_mock()
+                occupied_before = c.prefetch_tokens_occupied
+
+                first = self.submit(rid)
+                if not abort_before_command:
+                    self.run_commands()
+                    self.assertIs(c.prefetch_buffer.get_nowait(), first.operation)
+                    self.assertEqual(c.prefetch_tokens_occupied, occupied_before + 8)
+
+                self.assertTrue(c.release_pp_prefetch(rid))
+                c.mem_pool_host.free.assert_not_called()
+                self.assertIsNone(c.get_prefetch_submission(rid))
+
+                second = self.submit(rid)
+                self.assertTrue(second.decision)
+                self.assertIsNot(second.operation, first.operation)
+
+                self.run_commands()
+                if abort_before_command:
+                    self.assertIs(c.prefetch_buffer.get_nowait(), first.operation)
+                self.assertIs(c.prefetch_buffer.get_nowait(), second.operation)
+                self.assertEqual(c.prefetch_tokens_occupied, occupied_before + 16)
+
+                # First request's final ACK frees only its own buffers; B stays pending.
+                self.sync_acks(
+                    PrefetchAck(
+                        rid, first.operation, completed_tokens=8, completed_req=True
+                    )
+                )
+                self.assertIsNone(first.operation.host_indices)
+                self.assertEqual(c.prefetch_tokens_occupied, occupied_before + 8)
+                self.assertFalse(c.is_pp_prefetch_ready(rid))
+                self.assertEqual(c.mem_pool_host.free.call_count, 1)
+                self.assertTrue(
+                    torch.equal(c.mem_pool_host.free.call_args.args[0], first_buf)
+                )
+
+                # Second request's final ACK marks B ready and hands over B's operation.
+                self.sync_acks(
+                    PrefetchAck(
+                        rid, second.operation, completed_tokens=8, completed_req=True
+                    )
+                )
+                self.assertTrue(c.is_pp_prefetch_ready(rid))
+                state = c.take_ready_pp_prefetch(rid)
+                self.assertIsNotNone(state)
+                self.assertIs(state.operation, second.operation)
+                self.assertTrue(torch.equal(state.operation.host_indices, second_buf))
+
+                self.assertFalse(c.release_pp_prefetch(rid))
+                self.assertIsNone(c.get_prefetch_submission(rid))
+                self.assertNotIn(rid, c.pp_prefetch_states)
+                self.assertNotIn(rid, c.pp_prefetch_decisions)
+                c.prefetch_tokens_occupied = occupied_before
+
+    def test_follower_same_rid_retry_isolates_cancelled_and_early_tickets(self):
+        """Follower stages must keep per-rid tickets and pre-ticket cancels in
+        FIFO order when an aborted request's rid is reused."""
+        c, cache = self.c, self.cache
+        rid = "follower_retry"
+        first_submit = self.submit(rid)
+        ticket_a = pickle.loads(pickle.dumps(c.pp_prefetch_states[rid].ticket))
+        ticket_b = replace(ticket_a, matched_prefix_tokens=[20, 21, 22, 23, 24, 25])
+        self.assertEqual(ticket_a.handle, ticket_b.handle)
+        self.assertIsNotNone(first_submit.operation)
+
+        for mode in ("cancel_before_tickets", "tickets_before_abort"):
+            with self.subTest(mode=mode):
+                c.storage_config.pp_rank = 1
+                c._clear_pp_prefetch_state()
+                c.pp_prefetch_command_queue = Queue()
+                c.prefetch_buffer = Queue()
+                c.prefetch_tokens_occupied = 0
+                buf_a, buf_b = torch.arange(0, 8), torch.arange(200, 208)
+                c.mem_pool_host.alloc.side_effect = [buf_a, buf_b]
+                c.mem_pool_host.free.reset_mock()
+
+                if mode == "cancel_before_tickets":
+                    cache.bind_prefetch_ticket(rid)
+                    cache.finish(ticket_a.handle, CacheRequestOutcome.ABORT)
+                    cache.finish(ticket_a.handle, CacheRequestOutcome.ABORT)
+                    cache.bind_prefetch_ticket(rid)
+                    self.run_commands(ticket_a, ticket_b)
+                else:
+                    self.run_commands(ticket_a, ticket_b)
+                    cache.bind_prefetch_ticket(rid)
+                    self.assertTrue(c.release_pp_prefetch(rid))
+                    cache.bind_prefetch_ticket(rid)
+
+                op_a = c.prefetch_buffer.get_nowait()
+                op_b = c.prefetch_buffer.get_nowait()
+                self.assertEqual(
+                    op_a.storage_start, len(ticket_a.matched_prefix_tokens)
+                )
+                self.assertEqual(
+                    op_b.storage_start, len(ticket_b.matched_prefix_tokens)
+                )
+                self.assertEqual(c.prefetch_tokens_occupied, 16)
+
+                self.sync_acks(
+                    PrefetchAck(rid, op_a, completed_tokens=8, completed_req=True)
+                )
+                self.assertIsNone(op_a.host_indices)
+                self.assertEqual(c.prefetch_tokens_occupied, 8)
+                self.assertFalse(c.is_pp_prefetch_ready(rid))
+                self.assertEqual(c.mem_pool_host.free.call_count, 1)
+                self.assertTrue(
+                    torch.equal(c.mem_pool_host.free.call_args.args[0], buf_a)
+                )
+
+                self.sync_acks(
+                    PrefetchAck(rid, op_b, completed_tokens=8, completed_req=True)
+                )
+                self.assertTrue(c.is_pp_prefetch_ready(rid))
+                state = c.take_ready_pp_prefetch(rid)
+                self.assertIsNotNone(state)
+                self.assertIs(state.operation, op_b)
+                self.assertEqual(
+                    state.operation.storage_start, len(ticket_b.matched_prefix_tokens)
+                )
+                self.assertFalse(c.release_pp_prefetch(rid))
+                self.assertEqual(c.pp_prefetch_states, {})
+                self.assertEqual(c.pp_prefetch_decisions, {})
+
+        # An unticketed request finishing on a follower must not cancel a later
+        # ticketed request's ticket that arrived early for the same rid.
+        c.storage_config.pp_rank = 1
+        c._clear_pp_prefetch_state()
+        c.prefetch_buffer = Queue()
+        c.prefetch_tokens_occupied = 0
+        buf_c = torch.arange(300, 308)
+        c.mem_pool_host.alloc.side_effect = [buf_c]
+        c.mem_pool_host.free.reset_mock()
+        self.run_commands(ticket_b)
+        op_c = c.prefetch_buffer.get_nowait()
+        self.assertFalse(c.release_pp_prefetch(rid))
+        cache.bind_prefetch_ticket(rid)
+        self.sync_acks(PrefetchAck(rid, op_c, completed_tokens=8, completed_req=True))
+        self.assertTrue(c.is_pp_prefetch_ready(rid))
+        state = c.take_ready_pp_prefetch(rid)
+        self.assertIsNotNone(state)
+        self.assertIs(state.operation, op_c)
+        c.mem_pool_host.free.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
