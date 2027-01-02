@@ -30,7 +30,13 @@ from unittest import mock
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.hicache_storage import HiCacheStorageConfig
+from sglang.srt.mem_cache.hicache_storage import (
+    HiCacheStorageConfig,
+    PoolName,
+    PoolTransfer,
+)
+from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
 from sglang.srt.mem_cache.storage.hf3fs.mini_3fs_metadata_server import (
     Hf3fsLocalMetadataClient,
 )
@@ -233,6 +239,100 @@ class HiCacheHF3FSPipelineStageTest(CustomTestCase):
                 )
                 self.assertTrue(storage.file_path.endswith(f"hicache.{expected}.bin"))
                 self.assertEqual(storage.rank, expected)
+
+
+class HiCacheHF3FSSidecarPoolTest(CustomTestCase):
+    """MHA sidecar pools transfer full K+V flat pages and must size slots accordingly."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp_dir = tempfile.mkdtemp(prefix="hf3fs_sidecar_unit_")
+        self.addCleanup(shutil.rmtree, self.tmp_dir, ignore_errors=True)
+
+    def test_mha_sidecar_pool_round_trips_full_flat_pages(self):
+        page_size = 4
+        for layout in ("layer_first", "page_first", "page_first_direct"):
+            with self.subTest(layout=layout):
+                device_pool = MHATokenToKVPool(
+                    size=page_size * 2,
+                    page_size=page_size,
+                    dtype=torch.float16,
+                    head_num=2,
+                    head_dim=8,
+                    layer_num=2,
+                    device="cpu",
+                    enable_memory_saver=False,
+                )
+                host_pool = MHATokenToKVPoolHost(
+                    buffer_info=device_pool.get_device_pool_infos()[0].buffer_info,
+                    host_to_device_ratio=2.0,
+                    host_size=0,
+                    page_size=page_size,
+                    layout=layout,
+                    pin_memory=False,
+                    device_capacity_tokens=device_pool.size,
+                    start_layer=device_pool.start_layer,
+                    end_layer=device_pool.end_layer,
+                )
+                self.addCleanup(host_pool.destroy)
+
+                expected_page_bytes = host_pool.get_size_per_token() * page_size
+                file_size = expected_page_bytes * 4
+                file_path = os.path.join(self.tmp_dir, f"sidecar-{layout}.bin")
+                storage = HiCacheHF3FS(
+                    rank=0,
+                    file_path=file_path,
+                    file_size=file_size,
+                    numjobs=1,
+                    bytes_per_page=expected_page_bytes,
+                    entries=4,
+                    client_timeout=5,
+                    dtype=torch.float16,
+                    metadata_client=Hf3fsLocalMetadataClient(),
+                    use_mock_client=True,
+                )
+                self.addCleanup(storage.close)
+                storage.register_mem_host_pool_v2(host_pool, PoolName.SWA)
+
+                expected_pages = []
+                for page_idx in range(2):
+                    payload = (
+                        torch.arange(
+                            page_idx * 1000,
+                            page_idx * 1000
+                            + host_pool.get_dummy_flat_data_page().numel(),
+                            dtype=torch.float16,
+                        )
+                        * 0.01
+                    )
+                    host_pool.set_from_flat_data_page(page_idx * page_size, payload)
+                    expected_pages.append(
+                        host_pool.get_data_page(page_idx * page_size, flat=True).clone()
+                    )
+
+                indices = torch.arange(2 * page_size, dtype=torch.int64)
+                transfer = PoolTransfer(
+                    name=PoolName.SWA,
+                    keys=["swa-p0", "swa-p1"],
+                    host_indices=indices,
+                )
+                self.assertEqual(
+                    storage.batch_set_v2([transfer]),
+                    {PoolName.SWA: [True, True]},
+                )
+                self.assertLessEqual(
+                    os.path.getsize(f"{file_path}.{PoolName.SWA}"),
+                    file_size,
+                )
+
+                host_pool.kv_buffer.zero_()
+                self.assertEqual(
+                    storage.batch_get_v2([transfer]),
+                    {PoolName.SWA: [True, True]},
+                )
+                for page_idx, expected in enumerate(expected_pages):
+                    actual = host_pool.get_data_page(page_idx * page_size, flat=True)
+                    self.assertTrue(torch.equal(actual, expected))
 
 
 if __name__ == "__main__":
